@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
+using System.Security.Cryptography;
 using System.Text;
 using UnityEditor;
 
@@ -32,11 +34,20 @@ namespace SourceGenBuilder.Editor
         private List<BuildStep> _buildQueue;
         private int _buildIndex;
         private HashSet<string> _firstTimeInstalls;
+        private string _stagingDirectory;
+        private FileStream _stagingLock;
+        private bool _hasInstallChanges;
         private readonly RotatingFileLog _log;
 
-        public bool IsBuilding { get; private set; }
+        public bool IsBuilding
+        {
+            get;
+            private set;
+        }
+
         public int StepCount => _buildQueue?.Count ?? 0;
         public int CurrentStepIndex => _buildIndex;
+
         public BuildStep? CurrentStep =>
             _buildQueue != null && _buildIndex < _buildQueue.Count ? _buildQueue[_buildIndex] : null;
 
@@ -72,134 +83,19 @@ namespace SourceGenBuilder.Editor
         /// </summary>
         public bool StartBuild(SourceGenBuilderSettings settings)
         {
-            if (IsBuilding)
-            {
-                _log.AppendTimestamped("A build is already in progress.");
-                return false;
-            }
-
             if (settings == null)
             {
                 _log.AppendTimestamped("ERROR: No settings asset assigned.");
                 return false;
             }
 
-            string projectRoot = SourceGenBuilderConstants.ProjectRoot;
+            return StartBuild(settings.Profiles);
+        }
 
-            _buildQueue = new List<BuildStep>();
-            _firstTimeInstalls = new HashSet<string>();
-
-            bool hasErrors = false;
-
-            foreach (var profile in settings.Profiles)
-            {
-                if (profile == null)
-                {
-                    continue;
-                }
-
-                string profileName = string.IsNullOrWhiteSpace(profile.DisplayName)
-                    ? profile.name
-                    : profile.DisplayName;
-
-                if (string.IsNullOrWhiteSpace(profile.SourceRoot))
-                {
-                    _log.AppendTimestamped($"ERROR: [{profileName}] Source root is empty. Skipping.");
-                    hasErrors = true;
-                    continue;
-                }
-
-                string sourceRootAbs;
-                try
-                {
-                    sourceRootAbs = PathUtils.ResolveProjectPath(profile.SourceRoot, projectRoot);
-                }
-                catch (Exception ex) when (ex is ArgumentException || ex is IOException || ex is NotSupportedException)
-                {
-                    _log.AppendTimestamped($"ERROR: [{profileName}] Invalid source root '{profile.SourceRoot}': {ex.Message}");
-                    hasErrors = true;
-                    continue;
-                }
-                if (!Directory.Exists(sourceRootAbs))
-                {
-                    _log.AppendTimestamped($"ERROR: [{profileName}] Source root directory not found: {sourceRootAbs}");
-                    hasErrors = true;
-                    continue;
-                }
-
-                foreach (var dep in profile.Dependencies)
-                {
-                    string error = PathUtils.ValidateBuildTargetAtRoot(dep, profileName, sourceRootAbs);
-                    if (error != null)
-                    {
-                        _log.AppendTimestamped($"ERROR: {error}");
-                        hasErrors = true;
-                        continue;
-                    }
-
-                    _buildQueue.Add(new BuildStep { Profile = profile, Target = dep, SourceRoot = sourceRootAbs });
-                }
-
-                {
-                    string error = PathUtils.ValidateBuildTargetAtRoot(profile.Generator, profileName, sourceRootAbs);
-                    if (error != null)
-                    {
-                        _log.AppendTimestamped($"ERROR: {error}");
-                        hasErrors = true;
-                    }
-                    else
-                    {
-                        _buildQueue.Add(new BuildStep { Profile = profile, Target = profile.Generator, SourceRoot = sourceRootAbs });
-                    }
-                }
-            }
-
-            if (hasErrors)
-            {
-                _log.AppendTimestamped("Build aborted due to validation errors. Fix the issues above and try again.");
-                _buildQueue = null;
-                _firstTimeInstalls = null;
-                return false;
-            }
-
-            if (_buildQueue.Count == 0)
-            {
-                _log.AppendTimestamped("Nothing to build. Add profiles with valid paths.");
-                _buildQueue = null;
-                _firstTimeInstalls = null;
-                return false;
-            }
-
-            foreach (var step in _buildQueue)
-            {
-                string installPath = PathUtils.Normalize(step.Target.InstallDllPath);
-                if (!File.Exists(PathUtils.ResolveProjectPath(installPath, projectRoot)))
-                {
-                    _firstTimeInstalls.Add(installPath);
-                }
-            }
-
-            _log.Rotate();
-            if (!DotNetSdkResolver.TryResolve(EditorApplication.applicationContentsPath, projectRoot,
-                    out var sdk, out string diagnostics))
-            {
-                _log.AppendTimestamped("ERROR: " + diagnostics);
-                _buildQueue = null;
-                _firstTimeInstalls = null;
-                return false;
-            }
-
-            if (!string.IsNullOrEmpty(diagnostics)) _log.AppendTimestamped(diagnostics);
-            _dotnetExecutable = sdk.ExecutablePath;
-            _log.AppendTimestamped($"Using .NET SDK from {sdk.Source}: {_dotnetExecutable}\n  Available SDKs: {sdk.Versions}");
-            _buildIndex = 0;
-            IsBuilding = true;
-
-            _log.AppendTimestamped($"Build started — {_buildQueue.Count} step(s) queued.");
-            EditorApplication.LockReloadAssemblies();
-
-            StartCurrentStep();
-            return true;
+        /// <summary>Builds one profile, including its own dependencies.</summary>
+        public bool StartProfileBuild(SourceGeneratorProfile profile)
+        {
+            return StartBuild(new[] { profile });
         }
 
         /// <summary>
@@ -295,7 +191,253 @@ namespace SourceGenBuilder.Editor
             CleanupState();
         }
 
+        private bool StartBuild(IReadOnlyList<SourceGeneratorProfile> profiles)
+        {
+            if (IsBuilding)
+            {
+                _log.AppendTimestamped("A build is already in progress.");
+                return false;
+            }
+
+            string projectRoot = SourceGenBuilderConstants.ProjectRoot;
+
+            _buildQueue = new List<BuildStep>();
+            _firstTimeInstalls = new HashSet<string>();
+            _hasInstallChanges = false;
+
+            bool hasErrors = false;
+
+            foreach (var profile in profiles)
+            {
+                if (profile == null)
+                {
+                    continue;
+                }
+
+                string profileName = string.IsNullOrWhiteSpace(profile.DisplayName)
+                    ? profile.name
+                    : profile.DisplayName;
+
+                if (string.IsNullOrWhiteSpace(profile.SourceRoot))
+                {
+                    _log.AppendTimestamped($"ERROR: [{profileName}] Source root is empty. Skipping.");
+                    hasErrors = true;
+                    continue;
+                }
+
+                string sourceRootAbs;
+                try
+                {
+                    sourceRootAbs = PathUtils.ResolveProjectPath(profile.SourceRoot, projectRoot);
+                }
+                catch (Exception ex) when (ex is ArgumentException || ex is IOException || ex is NotSupportedException)
+                {
+                    _log.AppendTimestamped(
+                        $"ERROR: [{profileName}] Invalid source root '{profile.SourceRoot}': {ex.Message}");
+                    hasErrors = true;
+                    continue;
+                }
+
+                if (!Directory.Exists(sourceRootAbs))
+                {
+                    _log.AppendTimestamped($"ERROR: [{profileName}] Source root directory not found: {sourceRootAbs}");
+                    hasErrors = true;
+                    continue;
+                }
+
+                foreach (var dep in profile.Dependencies)
+                {
+                    hasErrors |= !QueueTarget(profile, profileName, sourceRootAbs, dep, projectRoot);
+                }
+
+                hasErrors |= !QueueTarget(profile, profileName, sourceRootAbs, profile.Generator, projectRoot);
+            }
+
+            if (hasErrors)
+            {
+                _log.AppendTimestamped("Build aborted due to validation errors. Fix the issues above and try again.");
+                _buildQueue = null;
+                _firstTimeInstalls = null;
+                return false;
+            }
+
+            if (_buildQueue.Count == 0)
+            {
+                _log.AppendTimestamped("Nothing to build. Add profiles with valid paths.");
+                _buildQueue = null;
+                _firstTimeInstalls = null;
+                return false;
+            }
+
+            foreach (var step in _buildQueue)
+            {
+                string installPath = PathUtils.Normalize(step.Target.InstallDllPath);
+                if (!File.Exists(PathUtils.ResolveProjectPath(installPath, projectRoot)))
+                {
+                    _firstTimeInstalls.Add(installPath);
+                }
+            }
+
+            _log.Rotate();
+            if (!DotNetSdkResolver.TryResolve(EditorApplication.applicationContentsPath, projectRoot,
+                    out var sdk, out string diagnostics))
+            {
+                _log.AppendTimestamped("ERROR: " + diagnostics);
+                _buildQueue = null;
+                _firstTimeInstalls = null;
+                return false;
+            }
+
+            if (!string.IsNullOrEmpty(diagnostics))
+            {
+                _log.AppendTimestamped(diagnostics);
+            }
+
+            try
+            {
+                PreparePackageSources(projectRoot);
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+            {
+                _log.AppendTimestamped($"ERROR: Could not prepare package sources: {ex.Message}");
+                CleanupPackageSources();
+                _buildQueue = null;
+                _firstTimeInstalls = null;
+                return false;
+            }
+
+            _dotnetExecutable = sdk.ExecutablePath;
+            _log.AppendTimestamped(
+                $"Using .NET SDK from {sdk.Source}: {_dotnetExecutable}\n  Available SDKs: {sdk.Versions}");
+            _buildIndex = 0;
+            IsBuilding = true;
+
+            _log.AppendTimestamped($"Build started — {_buildQueue.Count} step(s) queued.");
+            EditorApplication.LockReloadAssemblies();
+
+            StartCurrentStep();
+            return IsBuilding;
+        }
+
         // ─── Internal ───────────────────────────────────────────────────
+
+        private bool QueueTarget(
+            SourceGeneratorProfile profile,
+            string profileName,
+            string sourceRoot,
+            BuildTarget target,
+            string projectRoot
+        )
+        {
+            try
+            {
+                string error = PathUtils.ValidateBuildTargetAtRoot(target, profileName, sourceRoot);
+                if (error != null)
+                {
+                    _log.AppendTimestamped($"ERROR: {error}");
+                    return false;
+                }
+
+                string installPath = PathUtils.Normalize(target.InstallDllPath);
+                var immutablePackage = PathUtils.FindImmutablePackage(installPath, projectRoot);
+                if (immutablePackage != null)
+                {
+                    _log.AppendTimestamped(
+                        $"ERROR: [{profileName}] Install target '{installPath}' is in read-only package " +
+                        $"'{immutablePackage.name}'. Embed the package to update its DLL, or choose a writable install path.");
+                    return false;
+                }
+
+                string csprojPath = Path.GetFullPath(Path.Combine(sourceRoot, PathUtils.Normalize(target.CsprojPath)));
+                var sourcePackage = PathUtils.FindImmutablePackage(sourceRoot, projectRoot);
+                var projectPackage = PathUtils.FindImmutablePackage(csprojPath, projectRoot);
+                if (sourcePackage?.name != projectPackage?.name)
+                {
+                    _log.AppendTimestamped(
+                        $"ERROR: [{profileName}] Source Root and '{target.CsprojPath}' must stay in the same read-only package.");
+                    return false;
+                }
+
+                _buildQueue.Add(new BuildStep { Profile = profile, Target = target, SourceRoot = sourceRoot });
+                return true;
+            }
+            catch (Exception ex) when (ex is ArgumentException || ex is IOException || ex is NotSupportedException)
+            {
+                _log.AppendTimestamped($"ERROR: [{profileName}] Invalid build target path: {ex.Message}");
+                return false;
+            }
+        }
+
+        private void PreparePackageSources(string projectRoot)
+        {
+            var packageCopies = new Dictionary<string, string>();
+            for (int index = 0; index < _buildQueue.Count; index++)
+            {
+                var step = _buildQueue[index];
+                var package = PathUtils.FindImmutablePackage(step.SourceRoot, projectRoot);
+                if (package == null)
+                {
+                    continue;
+                }
+
+                if (!packageCopies.TryGetValue(package.name, out string packageCopy))
+                {
+                    if (_stagingDirectory == null)
+                    {
+                        OpenPackageWorkspace();
+                    }
+
+                    packageCopy = Path.Combine(_stagingDirectory, package.name);
+                    CopyPackageSources(package.resolvedPath, packageCopy);
+                    packageCopies.Add(package.name, packageCopy);
+                }
+
+                string subpath = Path.GetRelativePath(package.resolvedPath, step.SourceRoot);
+                step.SourceRoot = Path.GetFullPath(Path.Combine(packageCopy, subpath));
+                _buildQueue[index] = step;
+            }
+        }
+
+        private void OpenPackageWorkspace()
+        {
+            string root = Path.Combine(SourceGenBuilderConstants.LogFolderPath, "BuildSources");
+            Directory.CreateDirectory(root);
+            _stagingLock = new FileStream(
+                Path.Combine(root, "build.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+
+            // Give repeat builds the same source paths while rejecting a concurrent workspace owner.
+            _stagingDirectory = Path.Combine(root, "Workspace");
+            if (Directory.Exists(_stagingDirectory))
+            {
+                Directory.Delete(_stagingDirectory, recursive: true);
+            }
+        }
+
+        private static void CopyPackageSources(string sourceRoot, string destinationRoot)
+        {
+            Directory.CreateDirectory(destinationRoot);
+            foreach (string file in Directory.EnumerateFiles(sourceRoot))
+            {
+                if (Path.GetFileName(file) != ".git")
+                {
+                    string destination = Path.Combine(destinationRoot, Path.GetFileName(file));
+                    File.Copy(file, destination);
+                    File.SetAttributes(destination, File.GetAttributes(destination) & ~FileAttributes.ReadOnly);
+                }
+            }
+
+            foreach (string directory in Directory.EnumerateDirectories(sourceRoot))
+            {
+                string name = Path.GetFileName(directory);
+                if (name is ".git" or "bin" or "obj" ||
+                    (File.GetAttributes(directory) & FileAttributes.ReparsePoint) != 0)
+                {
+                    continue;
+                }
+
+                CopyPackageSources(directory, Path.Combine(destinationRoot, name));
+            }
+        }
 
         private void StartCurrentStep()
         {
@@ -330,7 +472,9 @@ namespace SourceGenBuilder.Editor
             {
                 _log.AppendTimestamped($"Source root: {step.Profile.SourceRoot} → {workDir}");
             }
-            _log.AppendTimestamped($"[{_buildIndex + 1}/{_buildQueue.Count}] dotnet build {Path.GetFileName(csprojRel)} → {dllName} ...");
+
+            _log.AppendTimestamped(
+                $"[{_buildIndex + 1}/{_buildQueue.Count}] dotnet build {Path.GetFileName(csprojRel)} → {dllName} ...");
 
             try
             {
@@ -338,7 +482,8 @@ namespace SourceGenBuilder.Editor
             }
             catch (Exception ex)
             {
-                _log.AppendTimestamped($"ERROR: Failed to start the SDK host '{_dotnetExecutable}'.\n  Working directory: {workDir}\n  {ex.Message}");
+                _log.AppendTimestamped(
+                    $"ERROR: Failed to start the SDK host '{_dotnetExecutable}'.\n  Working directory: {workDir}\n  {ex.Message}");
                 _activeProcess = null;
                 Finish(false);
                 return;
@@ -346,7 +491,8 @@ namespace SourceGenBuilder.Editor
 
             if (_activeProcess == null)
             {
-                _log.AppendTimestamped($"ERROR: SDK host '{_dotnetExecutable}' did not return a process. Working directory: {workDir}");
+                _log.AppendTimestamped(
+                    $"ERROR: SDK host '{_dotnetExecutable}' did not return a process. Working directory: {workDir}");
                 Finish(false);
                 return;
             }
@@ -364,7 +510,10 @@ namespace SourceGenBuilder.Editor
 
         private void OnStdOutput(object sender, DataReceivedEventArgs args)
         {
-            if (args.Data == null) return;
+            if (args.Data == null)
+            {
+                return;
+            }
 
             lock (_outputLock)
             {
@@ -380,7 +529,10 @@ namespace SourceGenBuilder.Editor
 
         private void OnStdError(object sender, DataReceivedEventArgs args)
         {
-            if (args.Data == null) return;
+            if (args.Data == null)
+            {
+                return;
+            }
 
             lock (_outputLock)
             {
@@ -407,6 +559,12 @@ namespace SourceGenBuilder.Editor
             string destDir = Path.GetDirectoryName(destAbs)!;
             try
             {
+                if (File.Exists(destAbs) && DllsMatch(sourcePath, destAbs))
+                {
+                    _log.AppendTimestamped($"Already up to date → {installPath}");
+                    return true;
+                }
+
                 Directory.CreateDirectory(destDir);
                 File.Copy(sourcePath, destAbs, overwrite: true);
             }
@@ -415,13 +573,31 @@ namespace SourceGenBuilder.Editor
                 _log.AppendTimestamped($"ERROR: Could not copy '{sourcePath}' to '{destAbs}': {ex.Message}");
                 return false;
             }
+
+            _hasInstallChanges = true;
             _log.AppendTimestamped($"Copied → {installPath}");
             return true;
         }
 
+        private static bool DllsMatch(string sourcePath, string destinationPath)
+        {
+            using var source = File.OpenRead(sourcePath);
+            using var destination = File.OpenRead(destinationPath);
+            if (source.Length != destination.Length)
+            {
+                return false;
+            }
+
+            using var hash = SHA256.Create();
+            return hash.ComputeHash(source).SequenceEqual(hash.ComputeHash(destination));
+        }
+
         private void FinalizeInstall()
         {
-            AssetDatabase.Refresh(ImportAssetOptions.ForceSynchronousImport);
+            if (_hasInstallChanges)
+            {
+                AssetDatabase.Refresh(ImportAssetOptions.ForceSynchronousImport);
+            }
 
             foreach (var step in _buildQueue)
             {
@@ -443,7 +619,7 @@ namespace SourceGenBuilder.Editor
                 }
             }
 
-            _log.AppendTimestamped($"Done! All {_buildQueue.Count} DLL(s) installed.");
+            _log.AppendTimestamped($"Done! All {_buildQueue.Count} DLL(s) are up to date.");
         }
 
         private void ConfigureRuntimeDll(string assetPath)
@@ -485,7 +661,8 @@ namespace SourceGenBuilder.Editor
 
             for (int i = 0; i < existingLabels.Length; i++)
             {
-                if (string.Equals(existingLabels[i], SourceGenBuilderConstants.RoslynAnalyzerLabel, StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(existingLabels[i], SourceGenBuilderConstants.RoslynAnalyzerLabel,
+                        StringComparison.OrdinalIgnoreCase))
                 {
                     _log.AppendTimestamped($"Configured as Analyzer: {Path.GetFileName(assetPath)}");
                     return;
@@ -497,7 +674,8 @@ namespace SourceGenBuilder.Editor
             newLabels[existingLabels.Length] = SourceGenBuilderConstants.RoslynAnalyzerLabel;
 
             AssetDatabase.SetLabels(asset, newLabels);
-            _log.AppendTimestamped($"Configured as Analyzer + {SourceGenBuilderConstants.RoslynAnalyzerLabel} label: {Path.GetFileName(assetPath)}");
+            _log.AppendTimestamped(
+                $"Configured as Analyzer + {SourceGenBuilderConstants.RoslynAnalyzerLabel} label: {Path.GetFileName(assetPath)}");
         }
 
         private void KillProcess()
@@ -536,8 +714,35 @@ namespace SourceGenBuilder.Editor
             IsBuilding = false;
             _buildQueue = null;
             _firstTimeInstalls = null;
+            CleanupPackageSources();
 
             EditorApplication.UnlockReloadAssemblies();
+        }
+
+        private void CleanupPackageSources()
+        {
+            if (_stagingDirectory == null)
+            {
+                return;
+            }
+
+            try
+            {
+                if (Directory.Exists(_stagingDirectory))
+                {
+                    Directory.Delete(_stagingDirectory, recursive: true);
+                }
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+            {
+                _log.AppendTimestamped($"Temporary build sources left at '{_stagingDirectory}': {ex.Message}");
+            }
+            finally
+            {
+                _stagingDirectory = null;
+                _stagingLock.Dispose();
+                _stagingLock = null;
+            }
         }
     }
 }
