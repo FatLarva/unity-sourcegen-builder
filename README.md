@@ -32,10 +32,10 @@ When replacing the original `com.sourcegenbuilder.editor` package, remove that p
    - Set **Source Root** to the directory containing your .NET projects (relative to Unity project root, e.g. `Assets/Scripts/GeneratorSources~/MyGenerator`)
    - Add **Dependencies** (e.g. attribute libraries) with their csproj paths and install locations
    - Configure the **Generator** with its csproj path and install location
-4. **Add the Profile to Settings**: drag it into the profiles list
+4. **Add profiles to Settings**: drag them into the profiles list, or use **Find Profiles…** to search project and package profiles. Check the profiles you want, then choose **Add Selected**. Profiles already in Settings remain visible. If your selection includes package sample profiles, confirm once to copy just the selected profile assets.
 5. **Open the builder**: Tools → Source Gen Builder
 6. **Assign the Settings asset** in the left panel (auto-detected if only one exists)
-7. Click **Build All**
+7. Click the play icon on a profile row to build that profile and its dependencies, or click **Build All** to build the list in order.
 
 ## Profile Configuration
 
@@ -43,7 +43,9 @@ Each profile describes one generator/analyzer and its dependencies:
 
 **Source Root** is relative to the Unity project root, and **Csproj Path** is relative to Source Root. For sources in a UPM package, use `Packages/<package-id>/<source-folder>`: the builder resolves that logical path to the installed package's physical directory, including packages installed from Git URLs or local folders. Embedded packages and Git submodules work with the same profile. Ordinary project-relative paths, including `../` paths to external checkouts, also work.
 
-The resolved source directory is shown in the build log; profiles keep the logical path, so no cache path or commit hash needs to be entered manually. Install DLL paths under `Packages/<package-id>/...` are resolved in the same way, while Unity importer paths remain logical asset paths. The target directory must be writable.
+The build log shows the resolved working directory. Sources from read-only packages are copied into a temporary workspace under `Library/SourceGenBuilder` before the SDK writes build intermediates. DLLs can be installed into `Assets` or a writable package. Embed a package first if a profile must update a DLL shipped inside it.
+
+The builder skips existing DLLs when the resulting bytes match. Reproducible compilation requires identical inputs, including the SDK, compiler, references, source paths, and version metadata.
 
 - **Source Root**: working directory for `dotnet build`, relative to Unity project root
 - **Extra Build Args**: optional arguments appended to the `dotnet build` command

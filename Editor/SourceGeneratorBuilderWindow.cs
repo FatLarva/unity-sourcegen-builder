@@ -7,53 +7,41 @@ namespace SourceGenBuilder.Editor
 {
     public class SourceGeneratorBuilderWindow : EditorWindow
     {
-        // ── Settings asset ──────────────────────────────────────────────
-
-        private SourceGenBuilderSettings _settings;
-        private ReorderableList _reorderableList;
-        private SerializedObject _settingsSO;
-        private SerializedProperty _profilesProp;
-        private Vector2 _profileScroll;
+        private static SourceGeneratorBuilderWindow _instance;
+        private bool _autoScroll = true;
+        private GUIContent _buildProfileContent;
+        private GUIStyle _buttonStyle;
+        private bool _draggingSplitter;
+        private bool _isModal;
 
         // ── Build orchestrator ──────────────────────────────────────────
 
         private RotatingFileLog _log;
-        private BuildOrchestrator _orchestrator;
 
         // ── Window state ────────────────────────────────────────────────
 
         private Vector2 _logScroll;
-        private bool _autoScroll = true;
         private GUIStyle _logStyle;
-        private GUIStyle _buttonStyle;
+        private BuildOrchestrator _orchestrator;
+        private Vector2 _profileScroll;
+        private SourceGeneratorProfile _profileToBuild;
+        private SerializedProperty _profilesProp;
 
-        private static SourceGeneratorBuilderWindow _instance;
+        private ReorderableList _reorderableList;
+        // ── Settings asset ──────────────────────────────────────────────
+
+        private SourceGenBuilderSettings _settings;
+        private SerializedObject _settingsSO;
+
+        // ── Modal transitions ───────────────────────────────────────────
+
+        // Set by the modal when it closes itself (build done or cancel).
+        // Read after ShowModalUtility() returns to decide whether to reopen.
+        private bool _shouldReopenAsNormal;
 
         // ── Splitter ────────────────────────────────────────────────────
 
         private float _splitterRatio = 0.35f;
-        private bool _draggingSplitter;
-
-        // ── Window lifecycle ────────────────────────────────────────────
-
-        [MenuItem("Tools/Source Gen Builder")]
-        public static void ShowWindow()
-        {
-            if (_instance != null)
-            {
-                _instance.Focus();
-                return;
-            }
-
-            var window = CreateInstance<SourceGeneratorBuilderWindow>();
-            window.titleContent = new GUIContent("Source Gen Builder");
-            window.minSize = new Vector2(500, 350);
-            window.EnsureLogAndOrchestrator();
-            window._log.LoadFromDisk();
-            window.FindSettings();
-            _instance = window;
-            window.Show();
-        }
 
         private void OnEnable()
         {
@@ -80,6 +68,87 @@ namespace SourceGenBuilder.Editor
             }
         }
 
+        // ── GUI ─────────────────────────────────────────────────────────
+
+        private void OnGUI()
+        {
+            // If the build finished or was cancelled, close the modal before
+            // any layout calls. This must happen on the Layout event so IMGUI
+            // doesn't get confused by mismatched control counts on Repaint.
+            if (_shouldReopenAsNormal && Event.current.type == EventType.Layout)
+            {
+                Close();
+                GUIUtility.ExitGUI();
+                return;
+            }
+
+            EnsureStyles();
+            EnsureLogAndOrchestrator();
+
+            bool isBuilding = _orchestrator.IsBuilding;
+
+            if (isBuilding)
+            {
+                bool stillRunning = _orchestrator.Poll();
+                if (stillRunning)
+                {
+                    Repaint();
+                }
+            }
+
+            DrawToolbar(isBuilding);
+
+            EditorGUILayout.BeginHorizontal();
+
+            float totalWidth = position.width;
+            float leftWidth = totalWidth * _splitterRatio;
+            float rightWidth = totalWidth - leftWidth - 6;
+
+            EditorGUILayout.BeginVertical(GUILayout.Width(leftWidth));
+            DrawProfilePanel(isBuilding);
+            EditorGUILayout.EndVertical();
+
+            DrawSplitter();
+
+            EditorGUILayout.BeginVertical(GUILayout.Width(rightWidth));
+            DrawStatus(isBuilding);
+            DrawBuildLog(isBuilding);
+            EditorGUILayout.EndVertical();
+
+            EditorGUILayout.EndHorizontal();
+
+            if (_profileToBuild != null)
+            {
+                var profile = _profileToBuild;
+                _profileToBuild = null;
+                if (_orchestrator.StartProfileBuild(profile))
+                {
+                    OpenAsModal();
+                }
+            }
+        }
+
+        // ── Window lifecycle ────────────────────────────────────────────
+
+        [MenuItem("Tools/Source Gen Builder")]
+        public static void ShowWindow()
+        {
+            if (_instance != null)
+            {
+                _instance.Focus();
+                return;
+            }
+
+            var window = CreateInstance<SourceGeneratorBuilderWindow>();
+            window.titleContent = new GUIContent("Source Gen Builder");
+            window.minSize = new Vector2(500, 350);
+            window.EnsureLogAndOrchestrator();
+            window._log.LoadFromDisk();
+            window.FindSettings();
+            _instance = window;
+            window.Show();
+        }
+
         private void EnsureLogAndOrchestrator()
         {
             _log ??= new RotatingFileLog(
@@ -100,14 +169,13 @@ namespace SourceGenBuilder.Editor
 
         private void OnBuildFinished(bool success)
         {
-            _shouldReopenAsNormal = true;
+            if (_isModal)
+            {
+                _shouldReopenAsNormal = true;
+            }
+
+            Repaint();
         }
-
-        // ── Modal transitions ───────────────────────────────────────────
-
-        // Set by the modal when it closes itself (build done or cancel).
-        // Read after ShowModalUtility() returns to decide whether to reopen.
-        private bool _shouldReopenAsNormal;
 
         private void OpenAsModal()
         {
@@ -132,6 +200,7 @@ namespace SourceGenBuilder.Editor
                 modal._log = logRef;
                 modal._orchestrator = orchestratorRef;
                 modal._settings = settingsRef;
+                modal._isModal = true;
                 _instance = modal;
 
                 // This BLOCKS until the modal is closed (build finishes, fails, or cancelled).
@@ -206,11 +275,30 @@ namespace SourceGenBuilder.Editor
                     rect.height = EditorGUIUtility.singleLineHeight;
 
                     var element = _profilesProp.GetArrayElementAtIndex(index);
+                    float buttonWidth = rect.height + 4;
+                    var buttonRect = new Rect(rect.xMax - buttonWidth, rect.y, buttonWidth, rect.height);
+                    rect.xMax = buttonRect.xMin - EditorGUIUtility.standardVerticalSpacing;
+
                     EditorGUI.PropertyField(rect, element, GUIContent.none);
+                    var profile = element.objectReferenceValue as SourceGeneratorProfile;
+                    using (new EditorGUI.DisabledScope(profile == null))
+                    {
+                        if (GUI.Button(buttonRect, _buildProfileContent, EditorStyles.miniButton))
+                        {
+                            _profileToBuild = profile;
+                        }
+                    }
                 },
 
                 elementHeight = EditorGUIUtility.singleLineHeight + 6,
             };
+        }
+
+        private void RefreshProfileList()
+        {
+            _settingsSO.Update();
+            _reorderableList.index = _profilesProp.arraySize - 1;
+            Repaint();
         }
 
         // ── Cached styles ───────────────────────────────────────────────
@@ -246,56 +334,14 @@ namespace SourceGenBuilder.Editor
                     padding = new RectOffset(8, 8, 3, 3),
                 };
             }
-        }
 
-        // ── GUI ─────────────────────────────────────────────────────────
-
-        private void OnGUI()
-        {
-            // If the build finished or was cancelled, close the modal before
-            // any layout calls. This must happen on the Layout event so IMGUI
-            // doesn't get confused by mismatched control counts on Repaint.
-            if (_shouldReopenAsNormal && Event.current.type == EventType.Layout)
+            if (_buildProfileContent == null)
             {
-                Close();
-                GUIUtility.ExitGUI();
-                return;
+                var playIcon = EditorGUIUtility.IconContent("PlayButton").image;
+                _buildProfileContent = playIcon != null
+                    ? new GUIContent(playIcon, "Build this profile")
+                    : new GUIContent("▶", "Build this profile");
             }
-
-            EnsureStyles();
-            EnsureLogAndOrchestrator();
-
-            bool isBuilding = _orchestrator.IsBuilding;
-
-            if (isBuilding)
-            {
-                bool stillRunning = _orchestrator.Poll();
-                if (stillRunning)
-                {
-                    Repaint();
-                }
-            }
-
-            DrawToolbar(isBuilding);
-
-            EditorGUILayout.BeginHorizontal();
-
-            float totalWidth = position.width;
-            float leftWidth = totalWidth * _splitterRatio;
-            float rightWidth = totalWidth - leftWidth - 6;
-
-            EditorGUILayout.BeginVertical(GUILayout.Width(leftWidth));
-            DrawProfilePanel();
-            EditorGUILayout.EndVertical();
-
-            DrawSplitter();
-
-            EditorGUILayout.BeginVertical(GUILayout.Width(rightWidth));
-            DrawStatus(isBuilding);
-            DrawBuildLog(isBuilding);
-            EditorGUILayout.EndVertical();
-
-            EditorGUILayout.EndHorizontal();
         }
 
         private void DrawSplitter()
@@ -388,18 +434,21 @@ namespace SourceGenBuilder.Editor
             EditorGUILayout.EndHorizontal();
         }
 
-        private void DrawProfilePanel()
+        private void DrawProfilePanel(bool isBuilding)
         {
             _profileScroll = EditorGUILayout.BeginScrollView(_profileScroll, GUILayout.ExpandHeight(true));
 
             EditorGUILayout.LabelField("Settings", EditorStyles.boldLabel);
 
-            EditorGUI.BeginChangeCheck();
-            _settings = (SourceGenBuilderSettings)EditorGUILayout.ObjectField(
-                _settings, typeof(SourceGenBuilderSettings), false);
-            if (EditorGUI.EndChangeCheck())
+            using (new EditorGUI.DisabledScope(isBuilding))
             {
-                BindSettings();
+                EditorGUI.BeginChangeCheck();
+                _settings = (SourceGenBuilderSettings)EditorGUILayout.ObjectField(
+                    _settings, typeof(SourceGenBuilderSettings), false);
+                if (EditorGUI.EndChangeCheck())
+                {
+                    BindSettings();
+                }
             }
 
             if (_settings == null)
@@ -420,9 +469,27 @@ namespace SourceGenBuilder.Editor
 
                 if (_settingsSO != null)
                 {
-                    _settingsSO.Update();
-                    _reorderableList?.DoLayoutList();
-                    _settingsSO.ApplyModifiedProperties();
+                    bool canEditSettings =
+                        AssetDatabase.IsOpenForEdit(_settings, StatusQueryOptions.UseCachedIfPossible);
+                    using (new EditorGUI.DisabledScope(isBuilding || !canEditSettings))
+                    {
+                        Rect searchRect = EditorGUILayout.GetControlRect(false);
+                        if (GUI.Button(searchRect, "Find Profiles…", EditorStyles.miniButton))
+                        {
+                            var settings = _settings;
+                            ProfileSelectionWindow.Open(
+                                settings,
+                                () => this != null && _settings == settings && _orchestrator is { IsBuilding: false },
+                                RefreshProfileList);
+                        }
+                    }
+
+                    using (new EditorGUI.DisabledScope(isBuilding || !canEditSettings))
+                    {
+                        _settingsSO.Update();
+                        _reorderableList?.DoLayoutList();
+                        _settingsSO.ApplyModifiedProperties();
+                    }
                 }
             }
 
@@ -465,12 +532,18 @@ namespace SourceGenBuilder.Editor
 
                     foreach (var profile in _settings.Profiles)
                     {
-                        if (profile == null) continue;
+                        if (profile == null)
+                        {
+                            continue;
+                        }
 
                         foreach (var dep in profile.Dependencies)
                         {
                             string path = PathUtils.Normalize(dep.InstallDllPath);
-                            if (string.IsNullOrEmpty(path)) continue;
+                            if (string.IsNullOrEmpty(path))
+                            {
+                                continue;
+                            }
 
                             total++;
                             if (File.Exists(Path.Combine(projectRoot, path)))
@@ -527,14 +600,23 @@ namespace SourceGenBuilder.Editor
 
         private void PingDlls()
         {
-            if (_settings == null) return;
+            if (_settings == null)
+            {
+                return;
+            }
 
             foreach (var profile in _settings.Profiles)
             {
-                if (profile == null) continue;
+                if (profile == null)
+                {
+                    continue;
+                }
 
                 string path = PathUtils.Normalize(profile.Generator.InstallDllPath);
-                if (string.IsNullOrEmpty(path)) continue;
+                if (string.IsNullOrEmpty(path))
+                {
+                    continue;
+                }
 
                 var asset = AssetDatabase.LoadAssetAtPath<Object>(path);
 
